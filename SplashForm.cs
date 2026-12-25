@@ -6,7 +6,7 @@ namespace ARMCaffeine
 {
     public partial class SplashForm : Form
     {
-        private System.Windows.Forms.Timer fadeTimer;
+        private System.Windows.Forms.Timer fadeTimer = null!;
         private int ticks = 0;
 
         public SplashForm()
@@ -22,7 +22,7 @@ namespace ARMCaffeine
             fadeTimer.Start();
         }
 
-        private void FadeOut(object sender, EventArgs e)
+        private void FadeOut(object? sender, EventArgs e)
         {
             ticks++;
             if (ticks > 20) // ~2s

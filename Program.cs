@@ -4,6 +4,9 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Drawing;
 using System.Globalization;
+using System.Threading;
+using System.IO;
+using System.Reflection;
 
 namespace ARMCaffeine
 {
@@ -28,19 +31,40 @@ namespace ARMCaffeine
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool PowerClearRequest(IntPtr PowerRequest, int RequestType);
 
-        const int PowerRequestSystemRequired = 0;
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        // POWER_REQUEST_TYPE: DisplayRequired=0, SystemRequired=1,
+        // AwayModeRequired=2, ExecutionRequired=3. O valor antigo (0)
+        // pedia a tela acesa, não o sistema trabalhando.
+        const int PowerRequestSystemRequired = 1;
+        // ExecutionRequired=3: no Modern Standby (S0) impede a suspensão do
+        // processo; implica SystemRequired. Não segura a tela.
+        const int PowerRequestExecutionRequired = 3;
+        // Sem esta flag o Windows espera o formato detalhado (módulo + ID de
+        // recurso) e PowerCreateRequest falha; com ela, vale SimpleReasonString.
+        const uint PowerRequestContextSimpleString = 0x1;
+        private static readonly IntPtr InvalidHandle = new IntPtr(-1);
 
         private IntPtr powerHandle = IntPtr.Zero;
+        private bool powerRequestActive;
+        private bool executionRequestActive;
+        private string lastLoggedState = "";
+        private int lastPowerError;
+        private System.Windows.Forms.Timer timer = null!;
+        private bool shutdownDone;
 
-        private NotifyIcon trayIcon;
-        private ToolStripMenuItem batteryItem;
-        private ToolStripMenuItem chargingItem;
-        private ToolStripMenuItem startupItem;
-        private ToolStripMenuItem languageItem;
+        private NotifyIcon trayIcon = null!;
+        private ToolStripMenuItem batteryItem = null!;
+        private ToolStripMenuItem chargingItem = null!;
+        private ToolStripMenuItem startupItem = null!;
+        private ToolStripMenuItem languageItem = null!;
 
         private const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
         private const string PrefKey = @"SOFTWARE\ARMCaffeine";
         private const string AppName = "ARMCaffeine";
+        private static readonly string AppVersion =
+            Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.1.0";
 
         private string currentLanguage = "English";
 
@@ -66,12 +90,14 @@ namespace ARMCaffeine
             // Restaurar preferências salvas
             LoadPreferences();
 
-            // Salvar sempre que mudar
-            batteryItem.CheckedChanged += (s, e) => SavePreferences();
-            chargingItem.CheckedChanged += (s, e) => SavePreferences();
+            // Salvar e reaplicar na hora sempre que mudar
+            batteryItem.CheckedChanged += (s, e) => { SavePreferences(); CheckPowerState(); };
+            chargingItem.CheckedChanged += (s, e) => { SavePreferences(); CheckPowerState(); };
 
             startupItem = new ToolStripMenuItem(LanguageResources.Translate("StartupOption", currentLanguage)) { CheckOnClick = true };
             startupItem.Checked = IsStartupEnabled();
+            // Migra valor antigo gravado sem aspas e sem /autostart.
+            if (startupItem.Checked) ToggleStartup(true);
             startupItem.CheckedChanged += (s, e) => ToggleStartup(startupItem.Checked);
 
             // Menu de idiomas
@@ -89,10 +115,10 @@ namespace ARMCaffeine
                 languageItem.DropDownItems.Add(langItem);
             }
 
+            var versionItem = new ToolStripMenuItem($"{AppName} v{AppVersion}") { Enabled = false };
             var exitItem = new ToolStripMenuItem(LanguageResources.Translate("ExitOption", currentLanguage), null, (s, e) =>
             {
-                ClearPowerRequest();
-                trayIcon.Visible = false;
+                Shutdown();
                 Application.Exit();
             });
 
@@ -106,13 +132,16 @@ namespace ARMCaffeine
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add(languageItem);
             contextMenu.Items.Add(new ToolStripSeparator());
+            contextMenu.Items.Add(versionItem);
             contextMenu.Items.Add(exitItem);
 
             trayIcon.ContextMenuStrip = contextMenu;
 
-            var timer = new System.Windows.Forms.Timer { Interval = 5000 };
+            timer = new System.Windows.Forms.Timer { Interval = 5000 };
             timer.Tick += (s, e) => CheckPowerState();
             timer.Start();
+            // Primeira checagem imediata, sem esperar o primeiro tick.
+            CheckPowerState();
         }
 
         private void CheckPowerState()
@@ -120,6 +149,12 @@ namespace ARMCaffeine
             var status = SystemInformation.PowerStatus;
             bool onBattery = status.PowerLineStatus == PowerLineStatus.Offline;
             bool onCharging = status.PowerLineStatus == PowerLineStatus.Online;
+
+            bool desired = (onBattery && batteryItem.Checked) || (onCharging && chargingItem.Checked);
+            if (desired)
+                SetPowerRequest();
+            else
+                ClearPowerRequest();
 
             string powerStatus = onBattery ? LanguageResources.Translate("BatteryOption", currentLanguage)
                                            : onCharging ? LanguageResources.Translate("ChargingOption", currentLanguage)
@@ -132,40 +167,137 @@ namespace ARMCaffeine
             if (string.IsNullOrWhiteSpace(activeOptions))
                 activeOptions = "None";
 
-            trayIcon.Text = $"{AppName}\nStatus: {powerStatus}\nActive: {activeOptions}";
-
-            if ((onBattery && batteryItem.Checked) || (onCharging && chargingItem.Checked))
-            {
-                SetPowerRequest();
-            }
-            else
-            {
-                ClearPowerRequest();
-            }
+            // Tooltip reflete o estado confirmado pela API, não só a opção marcada.
+            string holding = powerRequestActive ? "Yes"
+                : desired && lastPowerError != 0 ? $"Error {lastPowerError}"
+                : "No";
+            string text = $"{AppName} v{AppVersion}\nStatus: {powerStatus}\nActive: {activeOptions}\nHolding awake: {holding}";
+            LogStateChange(desired, holding);
+            trayIcon.Text = text.Length <= 127 ? text : text[..127];
         }
 
-        private void SetPowerRequest()
+        private bool SetPowerRequest()
         {
-            if (powerHandle == IntPtr.Zero)
+            if (powerRequestActive && executionRequestActive)
+                return true;
+
+            if (powerHandle == IntPtr.Zero || powerHandle == InvalidHandle)
             {
                 var reason = new REASON_CONTEXT
                 {
-                    Version = 0,
-                    Flags = 0,
+                    Version = 0, // POWER_REQUEST_CONTEXT_VERSION
+                    Flags = PowerRequestContextSimpleString,
                     SimpleReasonString = "ARMCaffeine keeping system awake"
                 };
                 powerHandle = PowerCreateRequest(ref reason);
+                if (powerHandle == IntPtr.Zero || powerHandle == InvalidHandle)
+                {
+                    lastPowerError = Marshal.GetLastWin32Error();
+                    powerHandle = IntPtr.Zero; // permite tentar de novo no próximo tick
+                    return false;
+                }
             }
 
-            PowerSetRequest(powerHandle, PowerRequestSystemRequired);
+            // SystemRequired + ExecutionRequired: a tela pode apagar
+            // normalmente, o sistema e o processo continuam trabalhando.
+            // Nada de PowerRequestDisplayRequired.
+            if (!powerRequestActive && !PowerSetRequest(powerHandle, PowerRequestSystemRequired))
+            {
+                lastPowerError = Marshal.GetLastWin32Error();
+                return false;
+            }
+            powerRequestActive = true;
+            if (!executionRequestActive && !PowerSetRequest(powerHandle, PowerRequestExecutionRequired))
+            {
+                lastPowerError = Marshal.GetLastWin32Error();
+                return false;
+            }
+            executionRequestActive = true;
+            lastPowerError = 0;
+            return true;
         }
 
-        private void ClearPowerRequest()
+        private bool ClearPowerRequest()
         {
-            if (powerHandle != IntPtr.Zero)
+            if (!powerRequestActive && !executionRequestActive)
+                return true;
+            if (powerHandle == IntPtr.Zero || powerHandle == InvalidHandle)
             {
-                PowerClearRequest(powerHandle, PowerRequestSystemRequired);
+                powerRequestActive = false;
+                executionRequestActive = false;
+                return true;
             }
+            if (executionRequestActive && !PowerClearRequest(powerHandle, PowerRequestExecutionRequired))
+            {
+                lastPowerError = Marshal.GetLastWin32Error();
+                return false;
+            }
+            executionRequestActive = false;
+            if (powerRequestActive && !PowerClearRequest(powerHandle, PowerRequestSystemRequired))
+            {
+                lastPowerError = Marshal.GetLastWin32Error();
+                return false;
+            }
+            powerRequestActive = false;
+            lastPowerError = 0;
+            return true;
+        }
+
+        // Log simples só em mudança de estado/erro, sem spam a cada tick.
+        private void LogStateChange(bool desired, string holding)
+        {
+            string state = $"desired={desired} holding={holding} error={lastPowerError}";
+            if (state == lastLoggedState)
+                return;
+            lastLoggedState = state;
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    AppName);
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "log.txt");
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > 256 * 1024)
+                {
+                    string old = path + ".old";
+                    if (File.Exists(old)) File.Delete(old);
+                    File.Move(path, old);
+                }
+                File.AppendAllText(path,
+                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} v{AppVersion} {state}{Environment.NewLine}");
+            }
+            catch
+            {
+                // Log nunca pode derrubar o utilitário.
+            }
+        }
+
+        private void Shutdown()
+        {
+            if (shutdownDone)
+                return;
+            shutdownDone = true;
+            timer?.Stop();
+            ClearPowerRequest();
+            if (powerHandle != IntPtr.Zero && powerHandle != InvalidHandle)
+            {
+                // Fechar o handle também libera qualquer pedido restante.
+                CloseHandle(powerHandle);
+                powerHandle = IntPtr.Zero;
+                powerRequestActive = false;
+                executionRequestActive = false;
+            }
+            trayIcon.Visible = false;
+            trayIcon.Dispose();
+            timer?.Dispose();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                Shutdown();
+            base.Dispose(disposing);
         }
 
         // --- Persistência via Registro ---
@@ -173,7 +305,7 @@ namespace ARMCaffeine
         {
             using (var key = Registry.CurrentUser.CreateSubKey(PrefKey))
             {
-                key.SetValue("Battery", batteryItem.Checked ? 1 : 0);
+                key!.SetValue("Battery", batteryItem.Checked ? 1 : 0);
                 key.SetValue("Charging", chargingItem.Checked ? 1 : 0);
             }
         }
@@ -184,8 +316,8 @@ namespace ARMCaffeine
             {
                 if (key != null)
                 {
-                    batteryItem.Checked = (int)(key.GetValue("Battery", 0)) == 1;
-                    chargingItem.Checked = (int)(key.GetValue("Charging", 0)) == 1;
+                    batteryItem.Checked = Convert.ToInt32(key.GetValue("Battery", 0)) == 1;
+                    chargingItem.Checked = Convert.ToInt32(key.GetValue("Charging", 0)) == 1;
                 }
             }
         }
@@ -194,7 +326,7 @@ namespace ARMCaffeine
         {
             using (var key = Registry.CurrentUser.CreateSubKey(PrefKey))
             {
-                key.SetValue("Language", currentLanguage);
+                key!.SetValue("Language", currentLanguage);
             }
         }
 
@@ -204,7 +336,9 @@ namespace ARMCaffeine
             {
                 if (key != null)
                 {
-                    currentLanguage = key.GetValue("Language", "English").ToString();
+                    var saved = key.GetValue("Language", "English")?.ToString();
+                    currentLanguage = saved != null && LanguageResources.SupportedLanguages.Contains(saved)
+                        ? saved : "English";
                 }
                 else
                 {
@@ -250,7 +384,7 @@ namespace ARMCaffeine
 
         private void UpdateMenuTexts()
         {
-            trayIcon.ContextMenuStrip.Items[0].Text = LanguageResources.Translate("KeepAwakeHeader", currentLanguage);
+            trayIcon.ContextMenuStrip!.Items[0].Text = LanguageResources.Translate("KeepAwakeHeader", currentLanguage);
             batteryItem.Text = LanguageResources.Translate("BatteryOption", currentLanguage);
             chargingItem.Text = LanguageResources.Translate("ChargingOption", currentLanguage);
             startupItem.Text = LanguageResources.Translate("StartupOption", currentLanguage);
@@ -273,10 +407,13 @@ namespace ARMCaffeine
         {
             using (var key = Registry.CurrentUser.OpenSubKey(RunKey, true))
             {
+                if (key == null)
+                    return;
                 if (enable)
                 {
-                    string exePath = Application.ExecutablePath;
-                    key.SetValue(AppName, exePath);
+                    // Aspas para caminhos com espaço e /autostart para não
+                    // mostrar a splash quando o Windows inicia o app.
+                    key.SetValue(AppName, $"\"{Application.ExecutablePath}\" /autostart");
                 }
                 else
                 {
@@ -318,6 +455,12 @@ namespace ARMCaffeine
         [STAThread]
         static void Main()
         {
+            // Instância única: duas cópias disputando o mesmo pedido só
+            // confundem o powercfg e o menu da bandeja.
+            using var mutex = new Mutex(true, @"Local\ARMCaffeine", out bool createdNew);
+            if (!createdNew)
+                return;
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -325,15 +468,20 @@ namespace ARMCaffeine
             var args = Environment.GetCommandLineArgs();
             bool autoStart = args.Length > 1 && args[1] == "/autostart";
 
+            // Cria o contexto antes da splash: o pedido de energia já entra
+            // na abertura, sem esperar a animação terminar.
+            var context = new TrayAppContext();
+
             if (!autoStart)
             {
-                using (var splash = new SplashForm())
-                {
-                    splash.ShowDialog();
-                }
+                // Splash não modal: a bandeja responde durante a animação e
+                // o pedido de energia já entrou na criação do contexto.
+                var splash = new SplashForm();
+                splash.FormClosed += (s, e) => splash.Dispose();
+                splash.Show();
             }
 
-            Application.Run(new TrayAppContext());
+            Application.Run(context);
         }
     }
 }

@@ -9,6 +9,16 @@
     <ApplicationIcon>ARMCaffeine_Tray.ico</ApplicationIcon>
     <Configurations>Debug;Release</Configurations>
     <Platforms>AnyCPU;ARM64</Platforms>
+    <!-- Publish reproduzível: dotnet publish -c Release -->
+    <RuntimeIdentifier>win-arm64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <Product>ARMCaffeine</Product>
+    <Description>Keep a Windows ARM PC awake on battery and/or charger; the display may turn off.</Description>
+    <Company>Arthur Lozano</Company>
   </PropertyGroup>
 
   <ItemGroup>

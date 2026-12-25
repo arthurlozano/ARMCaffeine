@@ -25,7 +25,9 @@ O ARMCaffeine resolve isso utilizando a API moderna de **Power Requests**, garan
 - Persistência das configurações via Registro do Windows.  
 - Opção para iniciar automaticamente com o Windows.  
 - Ícone adaptado ao tema claro/escuro do sistema.  
-- Tooltip dinâmico mostrando status atual e opções ativas.  
+- Tooltip dinâmico mostrando versão, status atual, opções ativas e se o pedido foi confirmado pela API.  
+- A tela pode apagar normalmente: os pedidos são `SystemRequired` + `ExecutionRequired` (Modern Standby), sem `DisplayRequired`.  
+- Log de mudanças/erros em `%LOCALAPPDATA%\ARMCaffeine\log.txt`.  
 - Suporte a múltiplos idiomas.  
 - Splash screen com logo ao executar manualmente (não aparece em auto‑start).
 
@@ -43,7 +45,8 @@ O ARMCaffeine resolve isso utilizando a API moderna de **Power Requests**, garan
 ## 🛠️ Tecnologias
 
 - **C# / .NET Windows Forms**  
-- API oficial de energia do Windows (`PowerSetRequest`)  
+- API oficial de energia do Windows (`PowerSetRequest`, System + Execution)  
+- Publish reproduzível `win-arm64` single-file framework-dependent: `dotnet publish -c Release`  
 - Persistência via Registro (`HKCU\Software\ARMCaffeine`)  
 
 ---

@@ -117,11 +117,11 @@ namespace ARMCaffeine
         // Método para traduzir
         public static string Translate(string key, string language)
         {
-            if (translations.ContainsKey(language) && translations[language].ContainsKey(key))
-                return translations[language][key];
+            if (translations.TryGetValue(language, out var dict) && dict.TryGetValue(key, out var value))
+                return value;
 
-            // fallback para inglês
-            return translations["English"][key];
+            // fallback para inglês, e para a própria chave se ela não existir
+            return translations["English"].TryGetValue(key, out var fallback) ? fallback : key;
         }
     }
 }
